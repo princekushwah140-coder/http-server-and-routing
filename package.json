@@ -1,0 +1,1 @@
+{"author":"Prince Kushwaha","dependencies":{"express":"^4.19.2"},"description":"UpStartInterns Task 01 - HTTP server and routing with Express","keywords":["nodejs","express","http-server","routing","rest-api"],"license":"ISC","main":"server.js","name":"http-server-and-routing","scripts":{"start":"node server.js"},"version":"1.0.0"}
