@@ -1,14 +1,19 @@
 const express = require("express");
 const { z } = require("zod");
+const { db, runMigrations } = require("./src/db");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Apply any pending migrations on startup so the API never runs
+// against missing tables. (You can also run `npm run migrate` yourself;
+// it is idempotent, so doing both is safe.)
+runMigrations();
+
 // ---------------------------------------------------------------------------
 // Error helpers
-// Every error response in this API uses one consistent shape:
+// Every error response uses one consistent shape:
 //   { "error": { "message": "...", "code": "...", "details": [...] } }
-// "details" is only present when there is extra structured info (validation).
 // ---------------------------------------------------------------------------
 
 class ApiError extends Error {
@@ -21,8 +26,7 @@ class ApiError extends Error {
 }
 
 // ---------------------------------------------------------------------------
-// Validation schemas (zod)
-// .strict() rejects unknown / extra fields instead of silently ignoring them.
+// Validation schemas (zod, .strict() rejects unknown/extra fields)
 // ---------------------------------------------------------------------------
 
 const createUserSchema = z
@@ -42,6 +46,7 @@ const createUserSchema = z
       .min(0, "age cannot be negative")
       .max(120, "age must be 120 or less")
       .optional(),
+    role: z.string().trim().min(1).max(100).optional(),
   })
   .strict();
 
@@ -64,9 +69,6 @@ const createProductSchema = z
   })
   .strict();
 
-// Validation middleware factory: validates req.body against a zod schema.
-// On success, req.body is replaced with the parsed (cleaned) data.
-// On failure, the ZodError is passed to the central error handler.
 function validate(schema) {
   return (req, res, next) => {
     const result = schema.safeParse(req.body ?? {});
@@ -78,31 +80,40 @@ function validate(schema) {
   };
 }
 
-// Parse JSON request bodies. Malformed JSON throws here and is converted
-// into a clean 400 response by the central error handler below.
+// Parse JSON bodies; malformed JSON -> clean 400 via central error handler.
 app.use(express.json());
 
-// Sample in-memory data (from Task 01)
-const users = [
-  { id: 1, name: "Prince Kushwaha", role: "Backend Developer Intern" },
-  { id: 2, name: "Aarav Sharma", role: "Frontend Developer" },
-  { id: 3, name: "Priya Singh", role: "Data Analyst" },
-];
+// ---------------------------------------------------------------------------
+// Prepared statements — parameterised queries ONLY (? placeholders).
+// User input is never interpolated into SQL, which prevents SQL injection.
+// ---------------------------------------------------------------------------
 
-const products = [
-  { id: 1, name: "Mechanical Keyboard", price: 2499, category: "Accessories" },
-  { id: 2, name: "Wireless Mouse", price: 999, category: "Accessories" },
-  { id: 3, name: "USB-C Hub", price: 1799, category: "Accessories" },
-];
+const queries = {
+  allUsers: db.prepare(
+    "SELECT id, name, email, age, role, created_at FROM users ORDER BY id"
+  ),
+  userById: db.prepare(
+    "SELECT id, name, email, age, role, created_at FROM users WHERE id = ?"
+  ),
+  insertUser: db.prepare(
+    "INSERT INTO users (name, email, age, role) VALUES (?, ?, ?, ?)"
+  ),
+  allProducts: db.prepare(
+    "SELECT id, name, price, stock, category, created_at FROM products ORDER BY id"
+  ),
+  productById: db.prepare(
+    "SELECT id, name, price, stock, category, created_at FROM products WHERE id = ?"
+  ),
+  insertProduct: db.prepare(
+    "INSERT INTO products (name, price, stock, category) VALUES (?, ?, ?, ?)"
+  ),
+};
 
-let nextUserId = users.length + 1;
-let nextProductId = products.length + 1;
-
-// Route 1: Home route — lists the available endpoints
+// Route 1: Home — lists endpoints
 app.get("/", (req, res) => {
   res.status(200).json({
     success: true,
-    message: "Welcome to the Validation and Error Handling API",
+    message: "Welcome to the Database Layer API",
     endpoints: {
       home: "GET /",
       health: "GET /api/health",
@@ -115,77 +126,84 @@ app.get("/", (req, res) => {
   });
 });
 
-// Route 2: Health check
+// Route 2: Health check (also confirms the database answers)
 app.get("/api/health", (req, res) => {
+  db.prepare("SELECT 1").get();
   res.status(200).json({
     success: true,
     status: "OK",
+    database: "connected",
     message: "Server is running",
     timestamp: new Date().toISOString(),
   });
 });
 
-// Route 3: Get all users
+// Route 3: Get all users (from DB)
 app.get("/api/users", (req, res) => {
-  res.status(200).json({
-    success: true,
-    count: users.length,
-    data: users,
-  });
+  const users = queries.allUsers.all();
+  res.status(200).json({ success: true, count: users.length, data: users });
 });
 
-// Route 4: Get a single user by ID (dynamic route)
+// Route 4: Get a single user by ID (parameterised)
 app.get("/api/users/:id", (req, res, next) => {
-  const id = Number(req.params.id);
-  const user = users.find((u) => u.id === id);
-
+  const user = queries.userById.get(Number(req.params.id));
   if (!user) {
     return next(
       new ApiError(404, "USER_NOT_FOUND", `User with id ${req.params.id} not found`)
     );
   }
-
-  return res.status(200).json({
-    success: true,
-    data: user,
-  });
+  return res.status(200).json({ success: true, data: user });
 });
 
-// Route 5: Create a user (validated)
-app.post("/api/users", validate(createUserSchema), (req, res) => {
-  const user = { id: nextUserId++, ...req.body };
-  users.push(user);
-
-  res.status(201).json({
-    success: true,
-    message: "User created successfully",
-    data: user,
-  });
+// Route 5: Create a user (validated, stored in DB; duplicate email -> 409)
+app.post("/api/users", validate(createUserSchema), (req, res, next) => {
+  const { name, email, age = null, role = null } = req.body;
+  try {
+    const info = queries.insertUser.run(name, email, age, role);
+    const user = queries.userById.get(info.lastInsertRowid);
+    return res.status(201).json({
+      success: true,
+      message: "User created successfully",
+      data: user,
+    });
+  } catch (err) {
+    if (err.code === "SQLITE_CONSTRAINT_UNIQUE") {
+      return next(
+        new ApiError(409, "EMAIL_ALREADY_EXISTS", `A user with email ${email} already exists`)
+      );
+    }
+    return next(err);
+  }
 });
 
-// Route 6: Get all products
+// Route 6: Get all products (from DB)
 app.get("/api/products", (req, res) => {
-  res.status(200).json({
-    success: true,
-    count: products.length,
-    data: products,
-  });
+  const products = queries.allProducts.all();
+  res.status(200).json({ success: true, count: products.length, data: products });
 });
 
-// Route 7: Create a product (validated)
-app.post("/api/products", validate(createProductSchema), (req, res) => {
-  const product = { id: nextProductId++, stock: 0, ...req.body };
-  products.push(product);
-
-  res.status(201).json({
-    success: true,
-    message: "Product created successfully",
-    data: product,
-  });
+// Route 7: Create a product (validated, stored in DB; duplicate name -> 409)
+app.post("/api/products", validate(createProductSchema), (req, res, next) => {
+  const { name, price, stock = 0, category = null } = req.body;
+  try {
+    const info = queries.insertProduct.run(name, price, stock, category);
+    const product = queries.productById.get(info.lastInsertRowid);
+    return res.status(201).json({
+      success: true,
+      message: "Product created successfully",
+      data: product,
+    });
+  } catch (err) {
+    if (err.code === "SQLITE_CONSTRAINT_UNIQUE") {
+      return next(
+        new ApiError(409, "PRODUCT_ALREADY_EXISTS", `A product named ${name} already exists`)
+      );
+    }
+    return next(err);
+  }
 });
 
-// 404 handler — runs when no route above matches.
-// This must stay AFTER all other routes.
+// 404 handler — after all routes
 app.use((req, res, next) => {
   next(
     new ApiError(404, "ROUTE_NOT_FOUND", `Route not found: ${req.method} ${req.originalUrl}`)
@@ -193,14 +211,10 @@ app.use((req, res, next) => {
 });
 
 // ---------------------------------------------------------------------------
-// Central error-handling middleware
-// Catches every error passed to next(err) or thrown in a route, and replies
-// with the same consistent shape. Internal details / stack traces are never
-// sent to the client.
+// Central error-handling middleware — one consistent shape, no stack traces.
 // ---------------------------------------------------------------------------
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
-  // 1. Validation errors from zod
   if (err instanceof z.ZodError) {
     return res.status(400).json({
       error: {
@@ -215,44 +229,30 @@ app.use((err, req, res, next) => {
     });
   }
 
-  // 2. Malformed JSON body (thrown by express.json() / body-parser)
   if (err.type === "entity.parse.failed" || err instanceof SyntaxError) {
     return res.status(400).json({
-      error: {
-        message: "Malformed JSON in request body",
-        code: "MALFORMED_JSON",
-      },
+      error: { message: "Malformed JSON in request body", code: "MALFORMED_JSON" },
     });
   }
 
-  // 3. Request body too large
   if (err.type === "entity.too.large") {
     return res.status(413).json({
-      error: {
-        message: "Request body too large",
-        code: "PAYLOAD_TOO_LARGE",
-      },
+      error: { message: "Request body too large", code: "PAYLOAD_TOO_LARGE" },
     });
   }
 
-  // 4. Errors we created on purpose (404s etc.)
   if (err instanceof ApiError) {
     const error = { message: err.message, code: err.code };
     if (err.details) error.details = err.details;
     return res.status(err.status).json({ error });
   }
 
-  // 5. Anything unexpected: log it on the server, hide it from the client
   console.error(err);
   return res.status(500).json({
-    error: {
-      message: "Internal server error",
-      code: "INTERNAL_ERROR",
-    },
+    error: { message: "Internal server error", code: "INTERNAL_ERROR" },
   });
 });
 
-// Start the server
 app.listen(PORT, () => {
   console.log(`Server running at http://localhost:${PORT}`);
 });

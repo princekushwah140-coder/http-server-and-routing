@@ -1,218 +1,132 @@
-# Validation and Error Handling
+# Database Layer with Migrations — UpStartInterns Task 03
 
-UpStartInterns Backend Development (Node.js) — **Task 02**
+Express API backed by a real **SQLite database** (`better-sqlite3`), with
+**migration files** that create the schema and a **seed script** for sample
+data. Builds on Task 01 (HTTP server and routing) and Task 02 (zod
+validation + consistent error handling): the in-memory arrays are gone —
+every route now reads/writes the database, and data survives restarts.
 
-This project extends Task 01 (HTTP server and routing) with:
-
-- **Request validation with [zod](https://zod.dev)** — every request body is checked against a schema before the route handler runs. Schemas use `.strict()`, so unknown/extra fields are rejected instead of silently ignored.
-- **A central error-handling middleware** — every error (validation failure, malformed JSON, unknown route, unexpected crash) is caught in one place and returned in one consistent shape. Stack traces and internal details are never sent to the client.
-
-## How to run
-
-### Prerequisites
-
-- Node.js (v18 or later) — check with `node --version`
-- npm
-
-### Steps
+## Setup from scratch
 
 ```bash
-# 1. Clone the repository
-git clone <your-repo-url>
-cd <repo-folder>
-
-# 2. Install dependencies (express + zod)
-npm install
-
-# 3. Start the server
-npm start
+npm install        # install dependencies
+npm run migrate    # create tables from migrations/ (safe to re-run)
+npm run seed       # insert sample users/products (safe to re-run)
+npm start          # server on http://localhost:3000
 ```
 
-The server runs at **http://localhost:3000**
+That is the full rebuild: delete `data/app.db`, run the four commands, and
+you are back to a working API with sample data.
 
-## Endpoints
+Optional environment variables:
 
-| Method | Route             | Description                              |
-| ------ | ----------------- | ---------------------------------------- |
-| GET    | `/`               | Welcome message and endpoint list        |
-| GET    | `/api/health`     | Server health check                      |
-| GET    | `/api/users`      | List of users                            |
-| GET    | `/api/users/:id`  | Single user by ID (e.g. `/api/users/1`)  |
-| POST   | `/api/users`      | Create a user (validated) → `201`        |
-| GET    | `/api/products`   | List of products                         |
-| POST   | `/api/products`   | Create a product (validated) → `201`     |
-| *      | any other route   | `404` in the standard error format       |
+| Variable        | Default         | Meaning                        |
+| --------------- | --------------- | ------------------------------ |
+| `PORT`          | `3000`          | HTTP port                      |
+| `DATABASE_PATH` | `./data/app.db` | SQLite database file location  |
 
-Data is stored in memory, so created users/products reset when the server restarts.
+## Database & migrations
 
-## Validation rules
+- **Engine:** SQLite via `better-sqlite3` (synchronous, prepared
+  statements). The DB file lives at `data/app.db` (gitignored).
+- **Migrations** live in `migrations/` and run in filename order:
+  - `001_create_users.sql` — `users` table
+  - `002_create_products.sql` — `products` table
+- The runner (`src/db.js`, invoked by `npm run migrate` and on server
+  start) records each applied file in a `schema_migrations` table and only
+  applies pending ones, each inside a transaction. **Running migrate twice
+  is a no-op** — no errors, no duplicates. To evolve the schema later, add
+  `003_....sql`; never edit an already-applied migration.
+- **Seed** (`npm run seed`, `scripts/seed.js`) inserts 3 sample users and
+  3 sample products only where the unique value is not already present, so it is
+  also safe to run repeatedly.
 
-### `POST /api/users`
+### Schema
 
-| Field   | Type   | Required | Rules                                  |
-| ------- | ------ | -------- | -------------------------------------- |
-| `name`  | string | yes      | 2–100 characters (trimmed)             |
-| `email` | string | yes      | must be a valid email address          |
-| `age`   | number | no       | whole number, 0–120                    |
+```sql
+users    (id INTEGER PK, name TEXT, email TEXT UNIQUE, age INTEGER NULL,
+          role TEXT NULL, created_at TEXT)
+products (id INTEGER PK, name TEXT UNIQUE, price REAL CHECK (price > 0),
+          stock INTEGER DEFAULT 0, category TEXT NULL, created_at TEXT)
+schema_migrations (id INTEGER PK, name TEXT UNIQUE, applied_at TEXT)
+```
 
-### `POST /api/products`
+### SQL injection safety
 
-| Field      | Type   | Required | Rules                          |
-| ---------- | ------ | -------- | ------------------------------ |
-| `name`     | string | yes      | 2–100 characters (trimmed)     |
-| `price`    | number | yes      | must be greater than 0         |
-| `stock`    | number | no       | whole number, 0 or more (default `0`) |
-| `category` | string | no       | 1–50 characters                |
+Every query is a **prepared statement with `?` placeholders** — user input
+is passed as bound parameters and is never interpolated into SQL strings.
 
-Any field not listed above is rejected (`.strict()` schemas). For example, sending `{ "name": "A", "email": "a@b.com", "isAdmin": true }` fails validation because `isAdmin` is not an allowed field.
+## API endpoints
 
-## Error format
+| Method | Route            | Description                        |
+| ------ | ---------------- | ---------------------------------- |
+| GET    | `/`              | Welcome + endpoint list            |
+| GET    | `/api/health`    | Health check (incl. DB check)      |
+| GET    | `/api/users`     | All users from DB                  |
+| GET    | `/api/users/:id` | One user by id (404 if missing)    |
+| POST   | `/api/users`     | Create user (validated) → 201      |
+| GET    | `/api/products`  | All products from DB               |
+| POST   | `/api/products`  | Create product (validated) → 201   |
 
-Every error response uses the same shape:
+### Validation (zod, strict — unknown fields rejected)
+
+- **User:** `name` 2–100 chars, `email` valid email, optional `age`
+  (whole number 0–120), optional `role`.
+- **Product:** `name` 2–100 chars, `price` > 0, optional `stock`
+  (whole number ≥ 0, default 0), optional `category`.
+
+### Error format (consistent everywhere)
 
 ```json
-{
-  "error": {
-    "message": "Human-readable summary",
-    "code": "MACHINE_READABLE_CODE",
-    "details": [
-      { "field": "email", "message": "email must be a valid email address", "code": "invalid_string" }
-    ]
-  }
-}
+{ "error": { "message": "...", "code": "...", "details": [ ... ] } }
 ```
 
-`details` is included for validation errors and lists every problem found, one entry per field.
+| Status | Code                     | When                              |
+| ------ | ------------------------ | --------------------------------- |
+| 400    | `VALIDATION_ERROR`       | Body fails zod schema (details per field) |
+| 400    | `MALFORMED_JSON`         | Body is not valid JSON            |
+| 404    | `USER_NOT_FOUND`         | No user with that id              |
+| 404    | `ROUTE_NOT_FOUND`        | Unknown route                     |
+| 409    | `EMAIL_ALREADY_EXISTS`   | Duplicate user email (unique)     |
+| 409    | `PRODUCT_ALREADY_EXISTS` | Duplicate product name (unique)   |
+| 413    | `PAYLOAD_TOO_LARGE`      | Body too large                    |
+| 500    | `INTERNAL_ERROR`         | Unexpected (details never leaked) |
 
-| Situation                     | Status | `code`              |
-| ----------------------------- | ------ | ------------------- |
-| Validation failed             | 400    | `VALIDATION_ERROR`  |
-| Malformed JSON body           | 400    | `MALFORMED_JSON`    |
-| User id not found             | 404    | `USER_NOT_FOUND`    |
-| Unknown route                 | 404    | `ROUTE_NOT_FOUND`   |
-| Request body too large        | 413    | `PAYLOAD_TOO_LARGE` |
-| Unexpected server error       | 500    | `INTERNAL_ERROR`    |
-
-## Try it (curl examples)
-
-### Existing GET routes (from Task 01)
+## Try it (curl)
 
 ```bash
-curl http://localhost:3000/
 curl http://localhost:3000/api/health
 curl http://localhost:3000/api/users
 curl http://localhost:3000/api/users/1
 curl http://localhost:3000/api/products
-```
 
-### Valid requests → `201 Created`
-
-```bash
+# Create a user -> 201
 curl -X POST http://localhost:3000/api/users \
   -H "Content-Type: application/json" \
-  -d '{"name": "Rahul Verma", "email": "rahul@example.com", "age": 21}'
+  -d '{"name":"Test User","email":"test@example.com","age":22}'
 
-curl -X POST http://localhost:3000/api/products \
-  -H "Content-Type: application/json" \
-  -d '{"name": "Laptop Stand", "price": 1499, "stock": 25, "category": "Accessories"}'
-```
-
-Response:
-
-```json
-{
-  "success": true,
-  "message": "User created successfully",
-  "data": { "id": 4, "name": "Rahul Verma", "email": "rahul@example.com", "age": 21 }
-}
-```
-
-### Invalid body → `400 VALIDATION_ERROR`
-
-```bash
+# Same email again -> 409 EMAIL_ALREADY_EXISTS
 curl -X POST http://localhost:3000/api/users \
   -H "Content-Type: application/json" \
-  -d '{"name": "R", "email": "not-an-email", "age": -5}'
-```
+  -d '{"name":"Test User","email":"test@example.com"}'
 
-```json
-{
-  "error": {
-    "message": "Validation failed",
-    "code": "VALIDATION_ERROR",
-    "details": [
-      { "field": "name", "message": "name must be at least 2 characters", "code": "too_small" },
-      { "field": "email", "message": "email must be a valid email address", "code": "invalid_string" },
-      { "field": "age", "message": "age cannot be negative", "code": "too_small" }
-    ]
-  }
-}
-```
-
-### Extra / unknown field → `400 VALIDATION_ERROR`
-
-```bash
+# Invalid body -> 400 VALIDATION_ERROR with per-field details
 curl -X POST http://localhost:3000/api/users \
   -H "Content-Type: application/json" \
-  -d '{"name": "Rahul Verma", "email": "rahul@example.com", "isAdmin": true}'
-```
+  -d '{"name":"T","email":"not-an-email","isAdmin":true}'
 
-```json
-{
-  "error": {
-    "message": "Validation failed",
-    "code": "VALIDATION_ERROR",
-    "details": [
-      { "field": "(body)", "message": "Unrecognized key(s) in object: 'isAdmin'", "code": "unrecognized_keys" }
-    ]
-  }
-}
-```
-
-### Malformed JSON → `400 MALFORMED_JSON`
-
-```bash
+# Malformed JSON -> 400 MALFORMED_JSON
 curl -X POST http://localhost:3000/api/users \
-  -H "Content-Type: application/json" \
-  -d '{"name": "Rahul", '
+  -H "Content-Type: application/json" -d '{bad json'
 ```
 
-```json
-{
-  "error": {
-    "message": "Malformed JSON in request body",
-    "code": "MALFORMED_JSON"
-  }
-}
+## Project structure
+
 ```
-
-### Unknown route → `404 ROUTE_NOT_FOUND`
-
-```bash
-curl http://localhost:3000/unknown-route
+server.js              Express app, routes, validation, error handling
+src/db.js              SQLite connection + migration runner
+migrations/            001_create_users.sql, 002_create_products.sql
+scripts/migrate.js     npm run migrate
+scripts/seed.js        npm run seed
+data/app.db            SQLite file (created by migrate, gitignored)
 ```
-
-```json
-{
-  "error": {
-    "message": "Route not found: GET /unknown-route",
-    "code": "ROUTE_NOT_FOUND"
-  }
-}
-```
-
-## How it works
-
-1. `validate(schema)` middleware runs before each POST handler. It parses `req.body` with zod's `safeParse`; on success the handler receives clean, typed data, on failure the `ZodError` is passed to `next()`.
-2. Route handlers signal expected errors (like a missing user) with `next(new ApiError(404, "USER_NOT_FOUND", "..."))` instead of formatting responses themselves.
-3. One central error-handling middleware at the end converts every error type — `ZodError`, body-parser `SyntaxError` (malformed JSON), `ApiError`, and anything unexpected — into the standard `{ error: { message, code, details? } }` shape. Unexpected errors are logged on the server and returned as a generic `500 INTERNAL_ERROR` with no stack trace or internal details.
-
-## Tech stack
-
-- Node.js
-- Express
-- zod
-
-## Author
-
-Prince Kushwaha

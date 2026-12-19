@@ -1,1 +1,26 @@
-{"author":"Prince Kushwaha","dependencies":{"express":"^4.19.2","zod":"^3.23.8"},"description":"UpStartInterns Task 02 - Validation and error handling with Express and zod","keywords":["nodejs","express","validation","zod","error-handling","rest-api"],"license":"ISC","main":"server.js","name":"validation-and-error-handling","scripts":{"start":"node server.js"},"version":"1.0.0"}
+{
+  "name": "database-layer-with-migrations",
+  "version": "1.0.0",
+  "description": "UpStartInterns Task 03 - Database layer with migrations (Express + SQLite + zod)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "migrate": "node scripts/migrate.js",
+    "seed": "node scripts/seed.js"
+  },
+  "keywords": [
+    "nodejs",
+    "express",
+    "sqlite",
+    "migrations",
+    "database",
+    "rest-api"
+  ],
+  "author": "Prince Kushwaha",
+  "license": "ISC",
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "express": "^4.22.3",
+    "zod": "^3.25.76"
+  }
+}
